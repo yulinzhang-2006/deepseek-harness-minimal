@@ -1,0 +1,10 @@
+node_modules/
+.env
+.env.*
+!.env.example
+hb_trace.jsonl
+out.txt
+err.txt
+eval-report-*.md
+*.log
+.DS_Store

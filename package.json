@@ -1,0 +1,28 @@
+{
+  "name": "my-mini-agent",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "@types/inquirer": "^9.0.10",
+    "@types/node": "^26.6.11",
+    "dotenv": "^18.0.10",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "@clack/prompts": "^1.9.0",
+    "boxen": "^9.0.0",
+    "chalk": "^6.0.1",
+    "inquirer": "^14.3.1",
+    "ora": "^10.0.0",
+    "undici": "^8.14.1"
+  }
+}
