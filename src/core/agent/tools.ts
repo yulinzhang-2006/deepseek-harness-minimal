@@ -9,12 +9,12 @@ const ALLOWED_ENGINES = ENGINES_ENV
 const engineOn = (name: string) => !ALLOWED_ENGINES || ALLOWED_ENGINES.has(name.toLowerCase());
 const VARIANTS_ON = process.env.HB_VARIANTS !== '0';
 const MOEGIRL = process.env.HB_MOEGIRL === '1';
-const SAFE_ENGINES = new Set((process.env.HB_ENGINES || 'bing,360,360news,baike,baike360').split(','));
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
 // 评测环境里外网可能被代理策略限制：HB_NO_EXTERNAL=1 时不做任何外部请求
 const NO_EXTERNAL = process.env.HB_NO_EXTERNAL === '1';
+
 export type SearchHit = {
   title: string;
   url: string;
@@ -59,7 +59,8 @@ function clean(s: string): string {
     .trim();
 }
 
-// 有些站点（360）会先 302 下发一个校验 Cookie，不回传就会无限重定向，这里做一次带 Cookie 的重试
+// 有些站点（360）会先 302 下发一个校验 Cookie，不回传就会无限重定向，这里做一次带 Cookie 的重试；
+// 同时支持 PDF（用 pdf-parse 抽文本）与 GBK/GB18030 解码
 async function fetchText(url: string, referer?: string, timeoutMs = 12000): Promise<string> {
   const headers: Record<string, string> = {
     'User-Agent': UA,
@@ -96,6 +97,17 @@ async function fetchText(url: string, referer?: string, timeoutMs = 12000): Prom
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > 4 && buf.subarray(0, 4).toString('latin1') === '%PDF') {
+      try {
+        // @ts-ignore pdf-parse 没有类型声明
+        const mod: any = await import('pdf-parse');
+        const pdfParse = mod?.default ?? mod;
+        const pdf = await pdfParse(buf);
+        return String(pdf?.text || '');
+      } catch (e: any) {
+        return `（PDF 解析失败：${e?.message || e}）`;
+      }
+    }
     const ct = res.headers.get('content-type') || '';
     let cs = /charset=["']?([\w-]+)/i.exec(ct)?.[1] || '';
     if (!cs) {
@@ -220,7 +232,7 @@ async function search360News(q: string): Promise<SearchHit[]> {
   return hits;
 }
 
-// ---------- 引擎 4：百度百科词条（高精度事实：出品方/导演/主演/改编自谁的小说/首播时间） ----------
+// ---------- 引擎 4：百度百科词条 ----------
 async function searchBaike(q: string): Promise<SearchHit[]> {
   const keys = strongTokensOf(q).slice(0, 3);
   if (q.length <= 14 && /[\u4e00-\u9fa5]/.test(q) && !keys.includes(q)) keys.push(q);
@@ -260,11 +272,10 @@ function moegirlSerialize<T>(task: () => Promise<T>): Promise<T> {
   return next;
 }
 
-// ---------- 引擎 5：萌娘百科（网络迷因/梗的主要词条库） ----------
+// ---------- 引擎 5：萌娘百科（默认关闭，HB_MOEGIRL=1 才启用） ----------
 async function searchMoegirl(q: string): Promise<SearchHit[]> {
   const keys = strongTokensOf(q).slice(0, 2);
   const hits: SearchHit[] = [];
-
   for (const key of keys) {
     const cached = MOEGIRL_CACHE.get(key);
     if (cached) {
@@ -301,7 +312,7 @@ async function searchMoegirl(q: string): Promise<SearchHit[]> {
   return hits;
 }
 
-// ---------- 引擎 6：360 百科（词条宽松、网络用法收录多） ----------
+// ---------- 引擎 6：360 百科 ----------
 async function searchBaike360(q: string): Promise<SearchHit[]> {
   const keys = strongTokensOf(q).slice(0, 2);
   const hits: SearchHit[] = [];
@@ -336,6 +347,7 @@ async function searchBaike360(q: string): Promise<SearchHit[]> {
   }
   return hits;
 }
+
 // ---------- 引擎 0：DeepSeek 官方 Agent 检索 API（有官方 key 才启用） ----------
 const DEEPSEEK_SEARCH_URL =
   process.env.DEEPSEEK_SEARCH_URL || 'https://api.deepseek.com/v1/tools/search';
@@ -343,16 +355,28 @@ const DEEPSEEK_SEARCH_KEY = process.env.DEEPSEEK_SEARCH_KEY || '';
 
 async function searchDeepSeek(q: string): Promise<SearchHit[]> {
   if (!DEEPSEEK_SEARCH_KEY) return [];
-  const res = await fetch(DEEPSEEK_SEARCH_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${DEEPSEEK_SEARCH_KEY}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ query: q, count: 8, need_content: true }),
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  let res: any = null;
+  let lastErr = '';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      res = await fetch(DEEPSEEK_SEARCH_URL, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${DEEPSEEK_SEARCH_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ query: q, count: 8, need_content: true }),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (res.ok) break;
+      lastErr = `HTTP ${res.status}`;
+      if (!(res.status === 429 || res.status >= 500)) throw new Error(lastErr);
+    } catch (e: any) {
+      lastErr = e?.message || String(e);
+    }
+    if (attempt === 0) await new Promise((r) => setTimeout(r, 800));
+  }
+  if (!res || !res.ok) throw new Error(lastErr || 'deepseek search failed');
   const data = (await res.json()) as any;
   const list: any[] = Array.isArray(data?.results) ? data.results : [];
   return list
@@ -496,7 +520,7 @@ const CACHE_TTL = 10 * 60 * 1000;
 
 export async function webSearch(query: string, fresh = false): Promise<string> {
   if (NO_EXTERNAL) {
-    return '（当前环境未开放外部检索，请直接基于已有知识与附件作答，并在置信度写“低（未联网核实）”。）';
+    return '（当前环境未开放外部检索，请直接基于已有知识与附件作答。）';
   }
   const q = normalizeQuery(query || '');
   if (!q) return '搜索失败：关键词为空。';
@@ -551,6 +575,8 @@ export async function webSearch(query: string, fresh = false): Promise<string> {
     if (freshOnly.length >= 4) chosen = freshOnly;
   }
   const merged = rankHits(diversify(chosen), q).slice(0, 10);
+  const zhHit = merged.find((h) => zhihuMemberToken(h.url));
+  const zhReading = zhHit ? await zhihuMemberReading(zhihuMemberToken(zhHit.url)!) : null;
   if (merged.length === 0) {
     return `没有搜到结果（引擎状态：${status.join(' ')}）。换更短的关键词试试，或改用 hotSearch 看热榜。`;
   }
@@ -572,7 +598,9 @@ export async function webSearch(query: string, fresh = false): Promise<string> {
   const body = merged
     .map((h, i) => `${i + 1}. [${h.source}] ${h.title}\n   ${prettyUrl(h.url)}\n   ${h.snippet || '（无摘要）'}`)
     .join('\n\n');
-  const text = `搜索词：${q}${freshFlag ? '（含按时间排序的结果）' : ''}｜引擎：${status.join(' ')}\n\n${body}${deepRead}`;
+  const text = `搜索词：${q}${freshFlag ? '（含按时间排序的结果）' : ''}｜引擎：${status.join(' ')}\n\n${body}${deepRead}${
+    zhReading ? `\n\n【平台公开计数】\n${zhReading}` : ''
+  }`;
   SEARCH_CACHE.set(cacheKey, { at: Date.now(), text });
   return text;
 }
@@ -602,10 +630,15 @@ function sourceScore(hit: SearchHit, query: string): number {
     const t = hit.title;
     const keys = strongTokensOf(query);
     const matched = keys.some((k) => t.includes(k) || k.includes(t));
-    score += matched ? 6 : 2; // 梗的主力来源，命中词条就置顶
+    score += matched ? 6 : 2;
   }
   if (hit.source === 'baike360') score += 4;
-  if (/(^|\.)(gov\.cn|edu\.cn)$/.test(host) || /(baike\.baidu\.com|wikipedia\.org|zhihu\.com|douban\.com|xinhuanet\.com|people\.com\.cn|cctv\.com|thepaper\.cn|caixin\.com|jiemian\.com|36kr\.com|sina\.com\.cn|theinitium\.com)/.test(host)) {
+  if (
+    /(^|\.)(gov\.cn|edu\.cn)$/.test(host) ||
+    /(baike\.baidu\.com|wikipedia\.org|zhihu\.com|douban\.com|xinhuanet\.com|people\.com\.cn|cctv\.com|thepaper\.cn|caixin\.com|jiemian\.com|36kr\.com|sina\.com\.cn|theinitium\.com)/.test(
+      host,
+    )
+  ) {
     score += 3;
   }
   if (/(blglhub\.com|mydramalist\.com)/.test(host)) score += 2;
@@ -615,6 +648,10 @@ function sourceScore(hit: SearchHit, query: string): number {
   if (/^https?:\/\/www\.so\.com\/link/.test(hit.url)) score -= 2;
   if (hit.source === '360news' || hit.source === 'bing·时间') score += 1;
   if (hit.source === 'deepseek') score += 8;
+  // 公告原文/交易所页面加权（财报/公告题更稳）
+  if (/data\.eastmoney\.com\/notices\/detail|np-cnotice-stock|hkexnews\.hk|cninfo\.com\.cn|sse\.com\.cn|szse\.cn/i.test(hit.url)) {
+    score += 3;
+  }
   return score;
 }
 
@@ -749,8 +786,7 @@ export async function hotSearch(platform = 'all'): Promise<string> {
 }
 
 // ---------- 读取网页正文 ----------
-// 很多站点（如 mydramalist / blglhub）真正的正文在 <main>、id="content"、<article> 里，
-// 直接截全文前 4000 字只会读到导航栏。这里先定位正文容器，再抽文字。
+// 真正的正文常在 <main>、id="content"、class="content"、<article> 里，直接截开头只会读到导航栏
 const CONTENT_MARKERS = ['<main', 'id="content"', 'class="content', '<article', 'id="main"', 'class="post'];
 
 function pickRegion(html: string): string {
@@ -770,20 +806,246 @@ function stripChrome(s: string): string {
     .replace(/<form[\s\S]*?<\/form>/gi, ' ');
 }
 
-export async function readUrl(url: string, maxChars = 6000): Promise<string> {
+// 从页面 HTML 里提取“原文/PDF/公告文件”链接（pdf.dfcfw / hkexnews / cninfo / 下载附件 等）
+function extractDocLinks(html: string, base: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const candidates: string[] = [];
+  const attrRe = /(?:href|src|data-url|data-src|data-href)\s*=\s*["']([^"']+)["']/gi;
+  let m: RegExpExecArray | null;
+  while ((m = attrRe.exec(html)) !== null) candidates.push(m[1]);
+  const absRe = /https?:(?:\\\/|\/)[^\s"'<>\\]+/g;
+  while ((m = absRe.exec(html)) !== null) candidates.push(m[0].replace(/\\\//g, '/'));
+  for (const raw of candidates) {
+    const t = raw.replace(/&amp;/g, '&').trim();
+    if (!t || /^(javascript|data|mailto|#)/i.test(t)) continue;
+    let abs: string;
+    try {
+      abs = new URL(t, base).href;
+    } catch {
+      continue;
+    }
+    // 排除广告/统计/搜索跳转链接（eastmoney 的“Choice数据下载”广告就带 download 字样）
+    if (/(?:^|[?&])(adid|ad|from|spm)=|choice\.eastmoney\.com\/\?|so\.com\/link|doubleclick|\/ads?\//i.test(abs)) continue;
+    const docLike =
+      /\.pdf(\?|$)|pdf\.dfcfw\.com\/pdf\/|hkexnews\.hk.*\.pdf|cninfo\.com\.cn.*\.pdf|\/pdf\//i.test(abs) ||
+      (/\.(?:docx?|xlsx?|pptx?)(\?|$)/i.test(abs) && /(attach|download|file)/i.test(abs));
+    if (!docLike || seen.has(abs)) continue;
+    seen.add(abs);
+    out.push(abs);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+// 东方财富公告页正文/附件由 JS 接口加载：取公开接口拿公告全文 + PDF 附件
+// 东方财富公告页正文/附件由 JS 接口加载：取公开接口拿公告全文 + PDF 附件；
+// 接口失败时用东财公告 PDF 的固定规则兜底（PDF 由 readUrl 的 pdf-parse 解析）
+async function eastmoneyNotice(url: string): Promise<{ title: string; text: string; attach: string[] } | null> {
+  let code = '';
+  let title = '';
+  let content = '';
+  let rawAttach: string[] = [];
+  try {
+    const u = new URL(url);
+    if (!/(^|\.)data\.eastmoney\.com$/i.test(u.hostname)) return null;
+    const m = u.pathname.match(/\/notices\/detail\/[^/]+\/([A-Za-z0-9]+)\.html/i);
+    if (!m) return null;
+    code = m[1];
+    const api = `https://np-cnotice-stock.eastmoney.com/api/content/ann?art_code=${encodeURIComponent(
+      code,
+    )}&client_source=web&page_index=1`;
+    const res = await fetch(api, {
+      headers: {
+        'User-Agent': UA,
+        Accept: 'application/json,text/plain,*/*',
+        Referer: 'https://data.eastmoney.com/',
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (res.ok) {
+      const j: any = await res.json();
+      const d = j?.data;
+      if (d) {
+        title = String(d.notice_title || '');
+        content = String(d.notice_content || '')
+          .replace(/\u0000+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        rawAttach = [
+          d.attach_url_web,
+          d.attach_url,
+          ...(Array.isArray(d.attach_list) ? d.attach_list.map((x: any) => x?.attach_url) : []),
+        ].filter((x: any) => typeof x === 'string' && /^https?:\/\//.test(x)) as string[];
+      }
+    }
+  } catch {
+    /* 接口不可达/超时：走下面的 PDF 兜底 */
+  }
+  if (!code) return null;
+  const attach = [...new Set(rawAttach)];
+  if (attach.length === 0) attach.push(`https://pdf.dfcfw.com/pdf/H2_${code}_1.pdf`);
+  return { title, text: content, attach };
+}
+
+// -------- 站点适配器：知乎用户/机构主页反爬时改走移动端公开接口（只读公开计数） --------
+const MOBILE_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1';
+
+const ZHIHU_FIELDS: Array<[string, string]> = [
+  ['answer_count', '回答数'],
+  ['articles_count', '文章数'],
+  ['question_count', '提问数'],
+  ['pins_count', '想法数'],
+  ['columns_count', '专栏数'],
+  ['follower_count', '关注者数'],
+  ['voteup_count', '获赞数'],
+  ['thanked_count', '感谢数'],
+];
+
+function zhihuMemberToken(raw: string): string | null {
+  try {
+    const u = new URL(raw);
+    if (!/(^|\.)zhihu\.com$/i.test(u.hostname)) return null;
+    const m =
+      u.pathname.match(/^\/(?:people|org)\/([^/]+)\/?$/i) ??
+      u.pathname.match(/^\/api\/v4\/members\/([^/]+)\/?$/i);
+    return m?.[1] ? decodeURIComponent(m[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function zhihuMemberReading(token: string): Promise<string | null> {
+  const include = ZHIHU_FIELDS.map(([k]) => k).join(',');
+  const api = `https://www.zhihu.com/api/v4/members/${encodeURIComponent(token)}?include=${include}`;
+  try {
+    const res = await fetch(api, {
+      headers: {
+        'User-Agent': MOBILE_UA,
+        Accept: 'application/json, text/plain, */*',
+        'Accept-Language': 'zh-CN,zh;q=0.9',
+        Referer: `https://www.zhihu.com/people/${encodeURIComponent(token)}`,
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return null;
+    const j: any = await res.json();
+    if (!j || j.error || typeof j.name !== 'string') return null;
+    const lines = [`平台：知乎 · 用户「${j.name}」的公开计数（来源：api/v4/members 公开接口，与主页显示同源）`];
+    for (const [k, label] of ZHIHU_FIELDS) {
+      if (typeof j[k] === 'number') lines.push(`${label}：${j[k]}`);
+    }
+    lines.push(`抓取时刻：${new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（UTC+8）`);
+    lines.push('口径：以上是抓取时刻的平台实时值；若题目要求“截至某日”，需结合实时值与旧快照回推，工具无法读取历史列表。');
+    return lines.join('\n');
+  } catch {
+    return null;
+  }
+}
+
+export async function readUrl(url: string, maxChars = 6000, keyword = ''): Promise<string> {
   if (NO_EXTERNAL) return '（当前环境未开放外部检索。）';
+
+  // 知乎主页反爬：直接走公开计数接口
+  const zhToken = zhihuMemberToken(url);
+  if (zhToken) {
+    const reading = await zhihuMemberReading(zhToken);
+    if (reading) return reading.slice(0, maxChars);
+  }
+
   const u = (url || '').trim();
   if (!/^https?:\/\//i.test(u)) return `读取失败：URL 不合法（${u}）。`;
   try {
-    const html = await fetchText(u, undefined, 15000);
-    const titleM = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-    const title = titleM ? clean(titleM[1]) : u;
-    const text = clean(stripChrome(pickRegion(html)));
-    if (!text || text.length < 40) {
-      return `读取失败：${u} 没有可提取的正文（可能需要 JS 渲染，换一个来源页面试试）。`;
+    let html = '';
+    let plainText = '';
+    let docLinks: string[] = [];
+    let title = u;
+
+    // 东方财富公告页走公开接口拿全文 + PDF 附件
+    const em = await eastmoneyNotice(u);
+    if (em) {
+      plainText = em.text;
+      docLinks = em.attach.slice();
+      if (em.title) title = em.title;
+    } else {
+      html = await fetchText(u, undefined, 15000);
     }
-    const body = text.slice(0, maxChars);
-    return `【页面】${title}\n【链接】${u}\n【正文（节选 ${body.length} 字）】\n${body}${
+
+    const isHtml = !plainText && /<html|<body|<div|<p[\s>]/i.test(html.slice(0, 4000));
+    if (isHtml) {
+      const titleM = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      if (titleM) title = clean(titleM[1]);
+      for (const x of extractDocLinks(html, u)) {
+        if (!docLinks.includes(x)) docLinks.push(x);
+      }
+    }
+
+    let text = plainText || (isHtml ? clean(stripChrome(pickRegion(html))) : html.replace(/\s+/g, ' ').trim());
+    const linkBlock = docLinks.length
+      ? `\n【本页文件/原文链接】（若正文只是摘要/空壳，请用 readUrl 打开这些链接，必要时传 keyword）\n${docLinks
+          .map((x) => `- ${x}`)
+          .join('\n')}`
+      : '';
+    if (!text || text.length < 40) {
+      return `读取失败：${u} 没有可提取的正文（可能需要 JS 渲染，换一个来源页面试试）。${linkBlock}`;
+    }
+
+    // 带 keyword 且当前页没命中时，自动跟进本页前 2 个附件/原文（PDF 解析已支持）
+    if (keyword && docLinks.length) {
+      const kws0 = keyword.split(/[\s,，、|]+/).map((s) => s.trim()).filter((s) => s.length >= 2);
+      const low = text.toLowerCase();
+      const miss = kws0.length > 0 && kws0.every((k) => !low.includes(k.toLowerCase()));
+      if (miss) {
+        for (const link of docLinks.slice(0, 2)) {
+          try {
+            const docText = await fetchText(link, undefined, 25000);
+            if (process.env.HB_DEBUG_SEARCH === '1') {
+              console.error(`[attach] ${link} len=${docText ? docText.length : 0}`);
+            }
+            if (docText && docText.length > 40 && !docText.startsWith('（PDF 解析失败')) {
+              text += `\n\n【附件正文】\n${docText}`;
+              if (kws0.some((k) => text.toLowerCase().includes(k.toLowerCase()))) break;
+            }
+          } catch {
+            /* 附件读不到就用页面正文 */
+          }
+        }
+      }
+    }
+
+    let body = '';
+    if (keyword && keyword.trim()) {
+      const kws = keyword.split(/[\s,，、|]+/).map((s) => s.trim()).filter((s) => s.length >= 2);
+      const lower = text.toLowerCase();
+      const hits: number[] = [];
+      for (const kw of kws) {
+        let from = 0;
+        while (hits.length < 20) {
+          const i = lower.indexOf(kw.toLowerCase(), from);
+          if (i < 0) break;
+          hits.push(Math.max(0, i - 300));
+          from = i + kw.length;
+        }
+      }
+      hits.sort((a, b) => a - b);
+      const chunks: string[] = [];
+      let lastEnd = -1;
+      for (const pos of hits) {
+        if (pos <= lastEnd) continue;
+        const end = Math.min(text.length, pos + 900);
+        chunks.push(`…${text.slice(pos, end)}…`);
+        lastEnd = end - 100;
+        if (chunks.join('\n\n').length > maxChars) break;
+      }
+      body = chunks.length
+        ? chunks.join('\n\n').slice(0, maxChars)
+        : `（未找到关键词「${keyword}」的匹配；以下为文档开头）\n${text.slice(0, maxChars)}`;
+    } else {
+      body = text.slice(0, maxChars);
+    }
+
+    return `【页面】${title}\n【链接】${u}${keyword ? `\n【关键词】${keyword}` : ''}${linkBlock}\n【正文（节选 ${body.length} 字）】\n${body}${
       text.length > maxChars ? '\n……（已截断）' : ''
     }`;
   } catch (e: any) {
@@ -791,6 +1053,7 @@ export async function readUrl(url: string, maxChars = 6000): Promise<string> {
     return `读取失败（${why}）：${u}`;
   }
 }
+
 // ---------- 给大模型的工具清单 ----------
 export const availableTools = [
   {
@@ -798,7 +1061,7 @@ export const availableTools = [
     function: {
       name: 'webSearch',
       description:
-        '联网搜索（Bing + 360 + 360资讯 + 百度百科 + 360百科 多引擎聚合，返回标题、链接、摘要）。query 只放关键词（例如“美联储 加息 影响”），不要放整句问题，也不要把“最近/帮我/查一下”写进去。复杂问题请拆成 2-4 个不同角度的关键词，一次返回多个 tool_calls 并发调用。',
+        '联网搜索（Bing + 360 + 360资讯 + 百度百科 + 360百科 多引擎聚合，返回标题、链接、摘要）。query 只放关键词（例如“美联储 加息 影响”），不要放整句问题，也不要把“最近/帮我/查一下”写进去。复杂问题请拆成 2-4 个不同角度的关键词，一次返回多个 tool_calls 并发调用。题目有截止日期时，query 要原样带上该日期和“截至”（如“<关键词> 截至 <日期>”）。',
       parameters: {
         type: 'object',
         properties: {
@@ -832,11 +1095,16 @@ export const availableTools = [
     type: 'function',
     function: {
       name: 'readUrl',
-      description: '读取指定网页的正文文本（自动去标签）。搜索结果摘要不够、需要看原文细节时使用。',
+      description:
+        '读取指定网页/PDF 的正文文本（自动去标签、支持 PDF 抽取；知乎主页自动走公开计数接口，东方财富公告页自动取公告全文与附件）。长文档/财报/公告可传 keyword 定位关键词附近段落；若本页没命中会自动跟进页面里的原文/PDF 附件。若返回【本页文件/原文链接】或【附件正文】，要继续 readUrl 其中的 PDF/原文并传 keyword；财务/公告类问题须读到官方公告或报告原文，不能只凭新闻摘要或未读原文就回答“无法确定”。',
       parameters: {
         type: 'object',
         properties: {
-          url: { type: 'string', description: '要读取的完整网页链接（http/https）' },
+          url: { type: 'string', description: '要读取的完整网页链接（http/https，可为 PDF）' },
+          keyword: {
+            type: 'string',
+            description: '可选：长文档/财报/公告中要定位的关键词（如“上市开支”“附注”），返回关键词附近段落',
+          },
         },
         required: ['url'],
       },

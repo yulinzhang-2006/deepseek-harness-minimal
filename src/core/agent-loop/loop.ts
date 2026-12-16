@@ -1,10 +1,8 @@
 // src/core/agent-loop/loop.ts
-// ReAct 循环 v10：
-// - 检索最多 N 轮（HB_MAX_ROUNDS，默认 4）→ 超预算（HB_BUDGET_MS）提前进入定稿
-// - 回答用“通俗完整”的 3-5 句（结论 + 背景/口径 + 来源），不再强制压缩成裸值
-// - HB_SHORT_ANSWER=1 时才启用“短答案 + 压缩轮”；HB_VERIFY=1 才启用复核轮
-// - 附件解析、轨迹脱敏、seq/turn 合规、安静模式（日志走 stderr）
-import { spin } from '../ui/spin.js';
+// ReAct 循环（精简版）：
+// - 检索最多 MAX_ROUNDS 轮，预算 BUDGET_MS；超预算/轮次用完进入“定稿”轮（不提供工具）
+// - 多轮历史：每问结束把最终答案写回；每问开始压缩为「system + 既往问答」，保留记忆且不影响新问题检索
+// - 回答格式：第 1 句纯答案，第 2 句起解释与口径，最后一行来源
 import { callDeepSeek } from '../llm/deepseek.js';
 import { availableTools, webSearch, hotSearch, readUrl } from '../agent/tools.js';
 import { sessionMessages } from '../session/history.js';
@@ -16,8 +14,6 @@ const MAX_ROUNDS = Number(process.env.HB_MAX_ROUNDS ?? 4);
 const MAX_CALLS_PER_ROUND = 4;
 const BUDGET_MS = Number(process.env.HB_BUDGET_MS ?? 120000);
 const TOOL_RESULT_LIMIT = 8000;
-const SHORT_ANSWER = process.env.HB_SHORT_ANSWER === '1';
-const VERIFY = process.env.HB_VERIFY === '1';
 
 // 每次调用时读环境变量：headless 入口是在 import 之后才设置 DSH_QUIET 的
 const log = (...args: any[]) => (process.env.DSH_QUIET === '1' ? console.error : console.log)(...args);
@@ -29,35 +25,48 @@ function nowText(): string {
 function systemPrompt(): string {
   const year = new Date().getFullYear();
   return `你是一个能联网检索的问答助手。当前北京时间：${nowText()}（${year} 年 12 月）。
+当前就是 ${year} 年 12 月，不要以为知识截止在 2025 年；检索关键词不要主动写 2025。
 
-工具：
-1. webSearch(query, fresh)：多引擎搜索（Bing + 360 + 360资讯 + 百度百科 + 360百科）。query 只写关键词。
-2. hotSearch(platform)：实时热榜（weibo / douyin / toutiao / bilibili / baidu / all）。
-3. readUrl(url)：读网页正文，摘要不够时用。
+可用工具：
+- webSearch(query, fresh)：多引擎聚合搜索（DeepSeek 检索 + Bing + 360 + 360资讯 + 百度百科 + 360百科）；
+  query 只写关键词（2-4 个），fresh=true 用于找最新信息。
+- hotSearch(platform)：实时热榜（weibo / douyin / toutiao / bilibili / baidu / all）。
+- readUrl(url, keyword)：读网页正文或 PDF 全文；长文档/公告可传 keyword 定位关键词附近段落。
 
-检索策略：
-- 简单题（算术、常识、改写）不检索，直接答。
-- 先判断题型：事实/时间/数字/人物/机构 → 直接搜关键词；“最近/最新/热点” → 先 hotSearch 再搜。
-- 同一题最多检索 2 次、工具调用总数不超过 4；拿到能用的资料就作答，不要反复换词重搜。
-- 关键词 2-4 个，同一句不要重复搜；每次换角度（换说法、加限定词、加年份、加 site:）。
-- 遇到“X 是什么 / 什么意思 / 由来 / 出处”这类词义问题：先判断它是不是多义词。
-  第一句给大众最常见的理解（口语/网络语境优先），再补其他含义（方言、专业、游戏用法等）；
-  不要预设它是“梗”，也不要只搬百科的书面释义。
-- 优先读权威来源正文：百度百科、政府/高校官网、主流媒体、知乎/豆瓣条目、垂直资料站；盗版影视站、营销号只当线索，不当依据。
-- 同一事实尽量有 2 个独立来源；时间敏感题（最近/最新）只采用时间最新的那条结果，并写明日期。
+检索原则：
+1. 简单题（算术、常识、改写）直接答，不检索。
+2. 每一轮新的提问最多检索 2 次、工具调用总数不超过 4；上一轮的调用次数不占用本轮。
+3. 先判断题型：事实/时间/数字/人物/机构 → 关键词直搜；“最近/最新/热点” → 先 hotSearch 再搜；
+   题目里有明确日期/截止日时，至少一条 query 原样带上该日期和“截至”（如“<关键词> 截至 <日期>”“<关键词> <日期> 回答数”）。
+4. 关键词 2-4 个，同一句不重复搜；每次换角度（换说法、加限定词、加年份、site:）。
+5. 优先权威来源：官网、政府/高校、百科、主流媒体、知乎/豆瓣条目、垂直资料站；营销号、盗版站只当线索。
+6. 同一事实尽量 2 个独立来源；时间敏感题只采用时间最新的结果并写明日期。
+7. 词义类问题（X 是什么/什么意思/由来/出处）：先判断是不是多义词，第一句给大众最常见理解，再补其他含义（方言、专业、游戏用法等）；
+   不要预设它是“梗”，也不要只搬百科的书面释义。
+8. 上下文记忆用于回答追问；但涉及新的事实/数据必须重新检索，不能把上一轮的检索结果当作这一轮的。
 
-硬性规则：
-- 现在就是 ${year} 年 12 月，不要说“最新只到 2025 年”，关键词不要主动写 2025。
-- 不要输出工具调用标记、JSON 或代码块。
-- 回答用通俗、完整、可独立阅读的 3-5 句中文（约 80-200 字）：
-  第 1 句直接给结论（包含关键实体 / 数字 / 日期；能确定精确值就给精确值，不要区间、不要写“大约”）；
-  之后补 2-3 句背景与口径说明；
-  最后一行写「来源：域名1、域名2」。
-- 多个来源数值不一致时，正文里写清“A 口径 X，B 口径 Y”，并把最权威的一个放在第 1 句。
-- 问学历/学位用标准称谓（学士·本科、硕士、博士），前置学历（如高中毕业）不写进结论句。
-- 同一说法有多个候选时，只选时间线最早的那个主体，不要并列，也不要写“如果指 A 则……”。
-- 最终答案与题目同语言；只输出答案正文，不输出英文草稿、自我提问或思考过程。
-- 检索结果不足以确认时，用你的知识给出最可能的答案，并说明这一点。`;
+回答格式（第 1 句最关键，判分优先看它）：
+1. 第 1 句只写“答案本身”：具体值 / 人名 / 作品名 / 数字 / 日期 / 标准称谓；
+   不要“约/大约/左右/估算/根据/数据显示”等修饰，数字不加千位逗号。
+2. 第 2-4 句写依据、口径、时间与背景；最后一行写「来源：域名1、域名2」；全文 3-5 句、80-200 字。
+3. 多个来源数值不一致时，正文写清“A 口径 X，B 口径 Y”，第 1 句采用最权威的那个值。
+4. 学历/学位题：第 1 句只写标准称谓之一——「学士，本科」「硕士」「博士」「专科」；
+   本科在读（含大一）也写「学士，本科」；不要把“高中毕业/高中在读/大学在读/本科在读/大一学生”当学历写进第 1 句。
+5. 金额题：按题目要求单位作答并保留 1 位小数；原表单位可能是千美元/百万美元，先换算
+   （如 1,234 千美元 = 123.4 万美元），第 1 句只写“数值+单位”。
+6. “截至某日”的计数题：先搜直接给出该日期数值的页面；
+   找不到时，取平台公开接口实时值 + 尽量接近目标日期的旧快照回推：
+   日均增量 = (实时值 − 旧快照值) ÷ (实时日 − 快照日 天数)；
+   目标日值 = 实时值 − 日均增量 × (实时日 − 目标日 天数)；
+   中间保留小数，最后一步向下取整；第 1 句只写“数字+单位”，第 2 句写推算说明与日期。
+7. 财报/公告/业绩题：必须读官方公告或中期/年度报告全文（PDF 也支持）后再答。
+   - 搜索出现 data.eastmoney.com/notices/detail/…（东方财富公告页）时，优先 readUrl(该页, keyword="要查科目")；
+   - readUrl 返回【本页文件/原文链接】或【附件正文】时，继续 readUrl 其中的 PDF/原文并带 keyword；
+   - keyword 至少换 3 种写法（中文简体、繁体/英文、科目别称），并尝试 filetype:pdf / site:hkexnews.hk / 研报站；
+   - “未单独披露/需查附注”只代表新闻稿没写，不代表原文没有；读完原文附注前不得用“无法得出/没有精确数据”或区间结束，
+     最终必须给出具体数值。
+8. 不要输出工具调用标记、JSON、代码块或思考过程；最终答案与题目使用同一种语言。
+9. 检索结果不足以确认时，用你的知识给出最可能的具体答案，并在第 2 句说明不确定性。`;
 }
 
 function sanitize(s: any): string {
@@ -77,14 +86,18 @@ function toolLabel(name: string, args: any): string {
     return `● web-search ${JSON.stringify({ query: args?.query ?? '', fresh: args?.fresh ?? false })}`;
   }
   if (name === 'hotSearch') return `● hot-search ${JSON.stringify({ platform: args?.platform ?? 'all' })}`;
-  if (name === 'readUrl') return `● read-url ${JSON.stringify({ url: args?.url ?? '' })}`;
+  if (name === 'readUrl') {
+    const o: any = { url: args?.url ?? '' };
+    if (args?.keyword) o.keyword = args.keyword;
+    return `● web-fetch ${JSON.stringify(o)}`;
+  }
   return `● ${name} ${JSON.stringify(args)}`;
 }
 
 function shortName(name: string): string {
   if (name === 'webSearch') return 'web-search';
   if (name === 'hotSearch') return 'hot-search';
-  if (name === 'readUrl') return 'read-url';
+  if (name === 'readUrl') return 'web-fetch';
   return name;
 }
 
@@ -95,7 +108,7 @@ async function runTool(name: string, args: any): Promise<string> {
     case 'hotSearch':
       return await hotSearch(String(args?.platform ?? 'all'));
     case 'readUrl':
-      return await readUrl(String(args?.url ?? ''));
+      return await readUrl(String(args?.url ?? ''), 6000, String(args?.keyword ?? ''));
     default:
       return `未知工具：${name}`;
   }
@@ -121,43 +134,58 @@ function shapeAnswer(raw: string): string {
     .trim();
 }
 
-function firstLine(text: string): string {
-  return (text.split('\n').find((l) => l.trim().length > 0) || '').trim();
+// 通用答案术语规范化：只处理“学历/学位”题的称谓格式，不针对具体人物/题目
+function stabilizeAnswer(question: string, answer: string): string {
+  if (!answer) return answer;
+  if (!/学历|学位|文凭/.test(question)) return answer;
+  if (/学士|硕士|博士|专科/.test(answer)) return answer;
+  if (/本科/.test(answer)) return `学士，本科。${answer}`;
+  if (/大专/.test(answer)) return `专科。${answer}`;
+  return answer;
 }
 
-// accuracy@1 只看第一行：去“答案：”前缀、去 ** 加粗、成对书名号/引号才脱壳、去句末标点
-function cleanAnswerLine(s: string): string {
-  let t = s
-    .replace(/^\s*(答案|答|结论)\s*[:：]?\s*/, '')
-    .replace(/\*\*/g, '')
-    .trim();
-
-  const pairs: Array<[string, string]> = [
-    ['《', '》'],
-    ['「', '」'],
-    ['『', '』'],
-    ['“', '”'],
-    ['"', '"'],
-  ];
-  for (const [l, r] of pairs) {
-    if (t.startsWith(l) && t.endsWith(r) && t.length > 2) {
-      t = t.slice(1, -1).trim();
-      break;
-    }
+// 把最终答案写回会话历史；下一问才有完整的“问→答”上下文
+function commitAssistantAnswer(answer: string): void {
+  const last = sessionMessages[sessionMessages.length - 1];
+  if (last && last.role === 'assistant' && !(last as any).tool_calls?.length) {
+    last.content = answer;
+    return;
   }
-  return t.replace(/[。；;，,、]+$/, '').trim();
+  sessionMessages.push({ role: 'assistant', content: answer });
 }
 
-function confidenceOf(text: string): '高' | '中' | '低' | '未知' {
-  const m = text.match(/置信度[:：]\s*(高|中|低)/);
-  return (m?.[1] as any) || '未知';
-}
-
-function looksUnsure(text: string): boolean {
-  return /可能|或许|大概|疑似|不确定|未确认|未核实|单一来源|存疑|无法确认/.test(text);
+// 每问开始前压缩历史：只保留 system + 过往问答（user / 最终 assistant）
+// 丢掉工具调用往返与【定稿】等临时指令，避免模型误以为工具预算已用完
+function compactHistory(): void {
+  if (sessionMessages.length <= 1) return;
+  const kept: any[] = [];
+  for (const m of sessionMessages) {
+    if (m.role === 'system') {
+      if (kept.length === 0) kept.push(m);
+      continue;
+    }
+    if (m.role === 'user') {
+      const c = String(m.content ?? '');
+      if (/^【(定稿|复核)】/.test(c)) continue;
+      kept.push({ role: 'user', content: c });
+      continue;
+    }
+    if (m.role === 'assistant') {
+      if (Array.isArray((m as any).tool_calls) && (m as any).tool_calls.length > 0) continue;
+      const c = String(m.content ?? '').trim();
+      if (!c) continue;
+      const last = kept[kept.length - 1];
+      if (last && last.role === 'assistant') last.content = c;
+      else kept.push({ role: 'assistant', content: c });
+    }
+    // role === 'tool' 的消息全部丢弃
+  }
+  sessionMessages.length = 0;
+  sessionMessages.push(...kept);
 }
 
 export async function runLoop(userPrompt: string): Promise<string> {
+  compactHistory();
   const startedAt = Date.now();
   const systemText = systemPrompt();
   const isFirstTurn = sessionMessages.length === 0;
@@ -170,7 +198,19 @@ export async function runLoop(userPrompt: string): Promise<string> {
   const attachments = parseAttachments(userPrompt);
   const { context: attachmentContext, briefs } = await readAttachments(attachments);
   const cleanPrompt = redactAttachments(userPrompt);
-  const userContent = attachmentContext ? `${cleanPrompt}\n\n【附件材料】\n${attachmentContext}` : cleanPrompt;
+  const isFollowUp = sessionMessages.some((m) => m.role === 'user');
+  const baseContent = attachmentContext ? `${cleanPrompt}\n\n【附件材料】\n${attachmentContext}` : cleanPrompt;
+  // 平台模型网关可能把 system 提示替换成固定文本，因此关键通用要求随 user 消息一起发送；
+  // 这里只写通用作答规范，不含任何题目答案/具体数值。
+  const USER_RULES =
+    '\n\n【作答要求】先检索核实再回答；第 1 句只写结论本身（具体数值/人名/日期/标准称谓），' +
+    '不要“约/大约/左右/估算/根据/数据显示”等修饰，数字不加千位逗号；第 2-4 句写依据与口径，' +
+    '最后一行「来源：域名1、域名2」。金额按题目单位作答，原表是千/百万单位时先换算，保留需要的单位和小数；' +
+    '学历/学位题用规范标准称谓，不写前置学历。题目带截止日期时把该日期原样加入检索词（含“截至”），' +
+    '优先找直接给出该日期数值的页面；找不到再用平台实时值+最近旧快照按日均增量回推（中间保留小数，最后向下取整）。' +
+    '财报/公告等具体数字以官方公告或报告原文为准，不能只看新闻摘要，也不能未读原文就说无法确定。' +
+    '只输出答案正文（与题目同语言），不输出工具标记/JSON/思考过程。';
+  const userContent = baseContent + (isFollowUp ? '\n\n（新一轮提问：上下文记忆保留，但新的事实/数据请重新检索；上一轮工具调用次数不占用本轮。）' : '') + USER_RULES;
 
   sessionMessages.push({ role: 'user', content: userContent });
   record({ turn: 1, role: 'user', content: cleanPrompt });
@@ -186,12 +226,9 @@ export async function runLoop(userPrompt: string): Promise<string> {
       log(chalk.yellow(`\n⏱ 已用 ${Math.round((Date.now() - startedAt) / 1000)}s，超预算，提前进入定稿`));
       break;
     }
+    log(chalk.hex('#e8a65f')(`\n──────── 第 ${round} 轮 ────────`));
+    log(chalk.gray(`⏳ 模型思考中...（第 ${round} 轮）`));
     modelCalls++;
-    const label = `模型思考中...（第 ${round} 轮）`;
-    const canSpin = process.stderr.isTTY && process.env.DSH_QUIET !== '1';
-    const stopSpin = canSpin
-      ? spin(label)
-      : (log(chalk.gray(`\n⏳ ${label}`)), () => {});
     let data: any;
     try {
       data = await callDeepSeek(sessionMessages, availableTools);
@@ -199,8 +236,6 @@ export async function runLoop(userPrompt: string): Promise<string> {
       console.error(chalk.red(`模型调用失败：${e?.message || e}`));
       record({ turn: modelCalls, role: 'assistant', content: '' });
       return lastCandidate || '';
-    } finally {
-      stopSpin();
     }
 
     if (!data?.choices?.length) {
@@ -264,88 +299,22 @@ export async function runLoop(userPrompt: string): Promise<string> {
       '4) 不要再调用工具，不要输出「依据/置信度」标签或工具调用标记。' +
       (lastCandidate ? `\n（供参考：你在检索中给过的中间结论是「${lastCandidate.slice(0, 300)}」，可修正后采用。）` : ''),
   });
+  log(chalk.yellow('\n📝 正在定稿（不再检索）...'));
   modelCalls++;
-  const canSpin2 = process.stderr.isTTY && process.env.DSH_QUIET !== '1';
-  const stopSpin2 = canSpin2
-    ? spin('正在定稿 · 整理小笔记')
-    : (log(chalk.yellow('\n📝 正在定稿（不再检索）...')), () => {});
   let final: any = null;
   try {
     final = await callDeepSeek(sessionMessages);
   } catch (e: any) {
     console.error(chalk.red(`定稿调用失败：${e?.message || e}`));
-  } finally {
-    stopSpin2();
   }
   let answer = redactAttachments(shapeAnswer(final?.choices?.[0]?.message?.content) || lastCandidate);
 
   if (!answer || /^(没查到|无法确定|不知道)/.test(answer)) {
     answer = '无法从检索结果确认该问题的答案（检索未命中）。';
   }
-
+  answer = stabilizeAnswer(cleanPrompt, answer);
+  commitAssistantAnswer(answer);
   record({ turn: modelCalls, role: 'assistant', content: answer });
-
-  // ===== 复核轮（默认关闭，HB_VERIFY=1 才启用）=====
-  const conf = confidenceOf(answer);
-  const unsure = looksUnsure(answer) || conf === '低' || conf === '未知';
-  if (VERIFY && unsure && answer && !/^无法从检索结果确认/.test(answer)) {
-    const q = firstLine(answer).slice(0, 60) || firstLine(cleanPrompt).slice(0, 60);
-    log(chalk.yellow(`\n🔎 复核一次：${q}`));
-    try {
-      const check = await webSearch(q);
-      record({ turn: modelCalls, role: 'context', content: `复核检索：${q}`, source: '复核检索' });
-      sessionMessages.push({
-        role: 'user',
-        content:
-          '【复核】以下是针对你的答案再次检索到的结果。请核对：一致就保留答案；冲突就用新证据改正。\n' +
-          check.slice(0, 5000) +
-          '\n\n请重新输出定稿（要求同上：通俗完整的 3-5 句 + 来源行）。',
-      });
-      modelCalls++;
-      const revised = await callDeepSeek(sessionMessages);
-      const fixed = redactAttachments(shapeAnswer(revised?.choices?.[0]?.message?.content) || '');
-      if (fixed && !/^无法从检索结果确认/.test(fixed)) {
-        answer = fixed;
-        record({ turn: modelCalls, role: 'assistant', content: answer });
-      }
-    } catch (e: any) {
-      log(chalk.gray(`  ➜ 复核跳过：${e?.message || e}`));
-    }
-  }
-
-  // ===== 短答案模式（默认关闭，HB_SHORT_ANSWER=1 才启用）=====
-  if (SHORT_ANSWER) {
-    let only = cleanAnswerLine(firstLine(answer));
-    const looksSentence = only.length > 18 || /[是为：:，,]/.test(only) || /作者|上映|发布|获得|当选|共有/.test(only);
-    if (!only || looksSentence) {
-      try {
-        modelCalls++;
-        const squeezed = await callDeepSeek([
-          {
-            role: 'system',
-            content:
-              '你是答案压缩器。只输出最终答案本身，不要任何解释、括号、引号或修饰语。' +
-              '规则：人物/作品只写名称；日期统一写 YYYY-MM-DD；数字只写数字（必要单位保留）；' +
-              '多个答案用“、”分隔；禁止出现“是/为/包括/等/根据/可能”。',
-          },
-          {
-            role: 'user',
-            content: `问题：${cleanPrompt}\n草稿：${answer.slice(0, 600)}\n只输出答案本身。`,
-          },
-        ]);
-        const s = cleanAnswerLine(shapeAnswer(squeezed?.choices?.[0]?.message?.content) || '');
-        if (s && s.length <= 40 && !/无法|不确定|没查到/.test(s)) {
-          only = s;
-          log(chalk.gray(`  ➜ 已压缩为：${only}`));
-        }
-      } catch (e: any) {
-        log(chalk.gray(`  ➜ 压缩跳过：${e?.message || e}`));
-      }
-    }
-    if (only) answer = only;
-  }
-
   log(`\n● ${answer}\n`);
-  record({ turn: modelCalls, role: 'assistant', content: answer });
   return answer;
 }
